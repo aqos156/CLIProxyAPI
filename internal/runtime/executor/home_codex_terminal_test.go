@@ -32,6 +32,9 @@ func (*terminalCodexHomeDispatcher) AbortAmbiguousDispatch() {}
 func TestHomeCodexTerminalStreamFailureUsesFreshDispatchOnNextRequest(t *testing.T) {
 	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 	var connections atomic.Int32
+	firstPayloadDelivered := make(chan struct{})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, errUpgrade := upgrader.Upgrade(w, r, nil)
 		if errUpgrade != nil {
@@ -43,7 +46,16 @@ func TestHomeCodexTerminalStreamFailureUsesFreshDispatchOnNextRequest(t *testing
 			return
 		}
 		if connections.Add(1) == 1 {
-			_ = conn.WriteJSON(map[string]any{"type": "response.created", "response": map[string]any{"id": "response-1"}})
+			if err := conn.WriteJSON(map[string]any{"type": "response.output_text.delta", "delta": "partial"}); err != nil {
+				t.Errorf("write first payload: %v", err)
+				return
+			}
+			// Fail the active stream after delivery, when the request can no longer retry bootstrap.
+			select {
+			case <-firstPayloadDelivered:
+			case <-ctx.Done():
+				return
+			}
 			_ = conn.WriteJSON(map[string]any{"type": "error", "status": http.StatusBadGateway, "error": map[string]any{"message": "terminal failure"}})
 		} else {
 			_ = conn.WriteJSON(map[string]any{"type": "response.completed", "response": map[string]any{"id": "response-2", "output": []any{}}})
@@ -69,8 +81,9 @@ func TestHomeCodexTerminalStreamFailureUsesFreshDispatchOnNextRequest(t *testing
 	manager.SetConfig(&config.Config{Home: config.HomeConfig{Enabled: true}})
 	manager.PublishHomeDispatch(dispatcher, executionregistry.New(), 1)
 	manager.RegisterExecutor(NewCodexWebsocketsExecutor(&config.Config{}))
+	defer manager.CloseExecutionSession("terminal-home-session")
 
-	ctx := cliproxyexecutor.WithDownstreamWebsocket(context.Background())
+	streamCtx := cliproxyexecutor.WithDownstreamWebsocket(ctx)
 	opts := cliproxyexecutor.Options{
 		Stream:         true,
 		SourceFormat:   sdktranslator.FormatOpenAIResponse,
@@ -81,14 +94,19 @@ func TestHomeCodexTerminalStreamFailureUsesFreshDispatchOnNextRequest(t *testing
 	}
 	request := cliproxyexecutor.Request{Model: "gpt-5-codex", Payload: []byte(`{"model":"gpt-5-codex","input":[]}`)}
 
-	first, errFirst := manager.ExecuteStream(ctx, []string{"codex"}, request, opts)
+	first, errFirst := manager.ExecuteStream(streamCtx, []string{"codex"}, request, opts)
 	if errFirst != nil {
 		t.Fatalf("first ExecuteStream() error = %v", errFirst)
 	}
+	firstChunk, ok := <-first.Chunks
+	if !ok || firstChunk.Err != nil || len(firstChunk.Payload) == 0 {
+		t.Fatalf("first stream did not deliver a payload: %+v", firstChunk)
+	}
+	close(firstPayloadDelivered)
 	for range first.Chunks {
 	}
 
-	second, errSecond := manager.ExecuteStream(ctx, []string{"codex"}, request, opts)
+	second, errSecond := manager.ExecuteStream(streamCtx, []string{"codex"}, request, opts)
 	if errSecond != nil {
 		t.Fatalf("second ExecuteStream() error = %v", errSecond)
 	}
@@ -100,8 +118,6 @@ func TestHomeCodexTerminalStreamFailureUsesFreshDispatchOnNextRequest(t *testing
 	if got := connections.Load(); got != 2 {
 		t.Fatalf("websocket connections = %d, want 2", got)
 	}
-
-	manager.CloseExecutionSession("terminal-home-session")
 }
 
 func TestHomeCodexTerminalStreamFailureDeliversErrorWithoutRetry(t *testing.T) {
